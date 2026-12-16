@@ -1,123 +1,130 @@
+# Docker Compose para desplegar GELCO en un servidor.
+# Las claves se leen de un archivo .env que NO se sube a GitHub.
+# Solo el gateway queda publicado (puerto 80); bases de datos y
+# microservicios se comunican por la red interna de Docker.
+
+x-app: &app
+  restart: unless-stopped
+
+x-env: &env
+  SPRING_CONFIG_IMPORT: "configserver:http://gelco-config:8888"
+  EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: "http://gelco-discovery:8761/eureka/"
+  JAVA_TOOL_OPTIONS: "-Xmx256m -XX:+UseSerialGC"
+  JWT_SECRET: "${JWT_SECRET:?falta JWT_SECRET en .env}"
+
 services:
 
-  # ══════════════════════════════════════════════════════════
-  # BASES DE DATOS
-  # ══════════════════════════════════════════════════════════
-
+  # ---------- Bases de datos ----------
   gelco-db-sqlserver:
+    <<: *app
     image: mcr.microsoft.com/mssql/server:2022-latest
-    container_name: gelco-db-sqlserver
-    ports:
-      - "1433:1433"
     environment:
       ACCEPT_EULA: "Y"
-      MSSQL_SA_PASSWORD: "Gelco2026*Strong"
       MSSQL_PID: "Express"
+      MSSQL_MEMORY_LIMIT_MB: "2048"
+      MSSQL_SA_PASSWORD: "${SQLSERVER_PASSWORD:?falta SQLSERVER_PASSWORD en .env}"
     volumes:
       - sqlserver_data:/var/opt/mssql
-      - ./init-db/mssql-init.sql:/init-db/mssql-init.sql
-      - ./init-db/mssql-entrypoint.sh:/init-db/mssql-entrypoint.sh
+      - ./init-db/mssql-init.sql:/init-db/mssql-init.sql:ro
+      - ./init-db/mssql-entrypoint.sh:/init-db/mssql-entrypoint.sh:ro
     entrypoint: ["/bin/bash", "/init-db/mssql-entrypoint.sh"]
     healthcheck:
-      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' || exit 1"]
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -d gelco_auth -Q 'SELECT 1' || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 10
-      start_period: 30s
+      retries: 20
+      start_period: 60s
 
   gelco-db-postgres:
+    <<: *app
     image: postgres:16-alpine
-    container_name: gelco-db-postgres
-    ports:
-      - "5433:5432"
     environment:
       POSTGRES_USER: gelco_admin
-      POSTGRES_PASSWORD: gelco2026*
-      POSTGRES_MULTIPLE_DATABASES: gelco_catalogo,gelco_consultoras,gelco_devoluciones
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?falta POSTGRES_PASSWORD en .env}"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./init-db/postgres-init.sh:/docker-entrypoint-initdb.d/init.sh
+      - ./init-db/postgres-init.sh:/docker-entrypoint-initdb.d/init.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U gelco_admin"]
+      test: ["CMD-SHELL", "pg_isready -U gelco_admin -d gelco_devoluciones"]
       interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 20
 
   gelco-db-mysql:
+    <<: *app
     image: mysql:8.0
-    container_name: gelco-db-mysql
-    ports:
-      - "3306:3306"
     environment:
-      MYSQL_ROOT_PASSWORD: gelco2026*
+      MYSQL_ROOT_PASSWORD: "${MYSQL_PASSWORD:?falta MYSQL_PASSWORD en .env}"
       MYSQL_USER: gelco_app
-      MYSQL_PASSWORD: gelco2026*
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD}"
     volumes:
       - mysql_data:/var/lib/mysql
-      - ./init-db/mysql-init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./init-db/mysql-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-pgelco2026*"]
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u gelco_app -p\"$$MYSQL_PASSWORD\" -e 'USE gelco_distribucion' || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 20
+      start_period: 30s
 
-  # ══════════════════════════════════════════════════════════
-  # INFRAESTRUCTURA
-  # ══════════════════════════════════════════════════════════
-
+  # ---------- Infraestructura ----------
   gelco-discovery:
-    build: ./gelco-discovery
-    container_name: gelco-discovery
-    ports:
-      - "8761:8761"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-discovery/Dockerfile
+    environment:
+      <<: *env
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8761/actuator/health || exit 1"]
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8761/actuator/health || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 20
+      start_period: 30s
 
   gelco-config:
-    build: ./gelco-config
-    container_name: gelco-config
-    ports:
-      - "8888:8888"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-config/Dockerfile
     environment:
-      - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://gelco-discovery:8761/eureka/
+      <<: *env
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8888/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
     depends_on:
       gelco-discovery:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8888/actuator/health || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
 
   gelco-gateway:
-    build: ./gelco-gateway
-    container_name: gelco-gateway
-    ports:
-      - "8080:8080"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-gateway/Dockerfile
     environment:
-      - SPRING_CONFIG_IMPORT=optional:configserver:http://gelco-config:8888
-      - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://gelco-discovery:8761/eureka/
+      <<: *env
+      # Evita que se pueda leer el Config Server (con claves) desde internet
+      SPRING_CLOUD_GATEWAY_SERVER_WEBFLUX_DISCOVERY_LOCATOR_ENABLED: "false"
+    ports:
+      - "80:8080"
     depends_on:
       gelco-config:
         condition: service_healthy
       gelco-discovery:
         condition: service_healthy
 
-  # ══════════════════════════════════════════════════════════
-  # SERVICIOS DE NEGOCIO — SQL SERVER (Contenedor)
-  # ══════════════════════════════════════════════════════════
-
+  # ---------- Servicios de negocio ----------
   gelco-auth-service:
-    build: ./gelco-auth-service
-    container_name: gelco-auth-service
-    ports:
-      - "8081:8081"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-auth-service/Dockerfile
     environment:
-      - SPRING_CONFIG_IMPORT=optional:configserver:http://gelco-config:8888
-      - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://gelco-discovery:8761/eureka/
+      <<: *env
+      SPRING_DATASOURCE_PASSWORD: "${SQLSERVER_PASSWORD}"
     depends_on:
       gelco-config:
         condition: service_healthy
@@ -126,18 +133,14 @@ services:
       gelco-db-sqlserver:
         condition: service_healthy
 
-  # ══════════════════════════════════════════════════════════
-  # SERVICIOS DE NEGOCIO — PostgreSQL
-  # ══════════════════════════════════════════════════════════
-
   gelco-catalogo-service:
-    build: ./gelco-catalogo-service
-    container_name: gelco-catalogo-service
-    ports:
-      - "8082:8082"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-catalogo-service/Dockerfile
     environment:
-      - SPRING_CONFIG_IMPORT=optional:configserver:http://gelco-config:8888
-      - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://gelco-discovery:8761/eureka/
+      <<: *env
+      SPRING_DATASOURCE_PASSWORD: "${POSTGRES_PASSWORD}"
     depends_on:
       gelco-config:
         condition: service_healthy
@@ -147,13 +150,13 @@ services:
         condition: service_healthy
 
   gelco-consultoras-service:
-    build: ./gelco-consultoras-service
-    container_name: gelco-consultoras-service
-    ports:
-      - "8084:8084"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-consultoras-service/Dockerfile
     environment:
-      - SPRING_CONFIG_IMPORT=optional:configserver:http://gelco-config:8888
-      - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://gelco-discovery:8761/eureka/
+      <<: *env
+      SPRING_DATASOURCE_PASSWORD: "${POSTGRES_PASSWORD}"
     depends_on:
       gelco-config:
         condition: service_healthy
@@ -163,13 +166,13 @@ services:
         condition: service_healthy
 
   gelco-devoluciones-service:
-    build: ./gelco-devoluciones-service
-    container_name: gelco-devoluciones-service
-    ports:
-      - "8086:8086"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-devoluciones-service/Dockerfile
     environment:
-      - SPRING_CONFIG_IMPORT=optional:configserver:http://gelco-config:8888
-      - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://gelco-discovery:8761/eureka/
+      <<: *env
+      SPRING_DATASOURCE_PASSWORD: "${POSTGRES_PASSWORD}"
     depends_on:
       gelco-config:
         condition: service_healthy
@@ -178,18 +181,14 @@ services:
       gelco-db-postgres:
         condition: service_healthy
 
-  # ══════════════════════════════════════════════════════════
-  # SERVICIOS DE NEGOCIO — MySQL
-  # ══════════════════════════════════════════════════════════
-
   gelco-pedidos-service:
-    build: ./gelco-pedidos-service
-    container_name: gelco-pedidos-service
-    ports:
-      - "8083:8083"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-pedidos-service/Dockerfile
     environment:
-      - SPRING_CONFIG_IMPORT=optional:configserver:http://gelco-config:8888
-      - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://gelco-discovery:8761/eureka/
+      <<: *env
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_PASSWORD}"
     depends_on:
       gelco-config:
         condition: service_healthy
@@ -199,13 +198,13 @@ services:
         condition: service_healthy
 
   gelco-capacitacion-service:
-    build: ./gelco-capacitacion-service
-    container_name: gelco-capacitacion-service
-    ports:
-      - "8085:8085"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-capacitacion-service/Dockerfile
     environment:
-      - SPRING_CONFIG_IMPORT=optional:configserver:http://gelco-config:8888
-      - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://gelco-discovery:8761/eureka/
+      <<: *env
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_PASSWORD}"
     depends_on:
       gelco-config:
         condition: service_healthy
@@ -215,13 +214,13 @@ services:
         condition: service_healthy
 
   gelco-distribucion-service:
-    build: ./gelco-distribucion-service
-    container_name: gelco-distribucion-service
-    ports:
-      - "8087:8087"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-distribucion-service/Dockerfile
     environment:
-      - SPRING_CONFIG_IMPORT=optional:configserver:http://gelco-config:8888
-      - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://gelco-discovery:8761/eureka/
+      <<: *env
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_PASSWORD}"
     depends_on:
       gelco-config:
         condition: service_healthy
@@ -230,25 +229,28 @@ services:
       gelco-db-mysql:
         condition: service_healthy
 
-  # ══════════════════════════════════════════════════════════
-  # SERVICIOS DE NEGOCIO — Sin BD propia
-  # ══════════════════════════════════════════════════════════
-
   gelco-reportes-service:
-    build: ./gelco-reportes-service
-    container_name: gelco-reportes-service
-    ports:
-      - "8088:8088"
+    <<: *app
+    build:
+      context: .
+      dockerfile: gelco-reportes-service/Dockerfile
     environment:
-      - SPRING_CONFIG_IMPORT=optional:configserver:http://gelco-config:8888
-      - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://gelco-discovery:8761/eureka/
+      <<: *env
+      # Antes apuntaba a una base en Azure; ahora usa el SQL Server de este compose
+      SPRING_DATASOURCE_URL: "jdbc:sqlserver://gelco-db-sqlserver:1433;databaseName=gelco_auth;encrypt=true;trustServerCertificate=true;"
+      SPRING_DATASOURCE_USERNAME: "sa"
+      SPRING_DATASOURCE_PASSWORD: "${SQLSERVER_PASSWORD}"
     depends_on:
       gelco-config:
         condition: service_healthy
       gelco-discovery:
         condition: service_healthy
+      gelco-db-sqlserver:
+        condition: service_healthy
+      gelco-auth-service:
+        condition: service_started
 
 volumes:
+  sqlserver_data:
   postgres_data:
   mysql_data:
-  sqlserver_data:
